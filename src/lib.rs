@@ -10,7 +10,7 @@
 //! - [`grants`] — row grants in Redis. [`GrantWriter`](grants::GrantWriter) at login,
 //!   read-only [`GrantStore`](grants::GrantStore) on the request
 //! - [`repo`] — typed Postgres layer: [`WithExecutor`](repo::WithExecutor), filters, [`DomainStatus`](repo::default::DomainStatus)
-//! - [`posting`] — multi-step post orchestration ([`PostingController`](posting::PostingController))
+//! - [`posting`] — multi-step post orchestration ([`PostingController`](posting::PostingController), [`confirm_ctx`](posting::confirm_ctx))
 //! - [`route`] — [`Success`](route::response::Success), [`ServiceError`](route::response::ServiceError), health routes
 //! - [`middleware`] — session / micro-service auth (installed by `#[run_app]`)
 //! - [`session`] — logged-in user id and `Grants<T>` on that session
