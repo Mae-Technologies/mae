@@ -4,6 +4,7 @@
 //! (`{ "data": ... }` on success, `{ "error": ... }` on failure). The client unwraps the
 //! `data` field and maps HTTP status codes back into [`Success`] / [`ServiceError`].
 
+use crate::context::{CALLER_SERVICE_HEADER, QUEUE_SERVICE_NAME};
 use crate::route::response::{ServiceError, ServiceResult, Success};
 use reqwest::{Client, header};
 use serde::Serialize;
@@ -25,7 +26,8 @@ pub struct HttpServiceClient {
     base_url: String,
     user_id: i32,
     micro_service_key: String,
-    micro_service_pass: String
+    micro_service_pass: String,
+    caller_service: Option<String>
 }
 
 fn unwrap_service_data(mut value: Value) -> Value {
@@ -117,8 +119,23 @@ impl HttpServiceClient {
             base_url: config.base_url,
             user_id: config.user_id,
             micro_service_key: config.micro_service_key,
-            micro_service_pass: config.micro_service_pass
+            micro_service_pass: config.micro_service_pass,
+            caller_service: None
         }
+    }
+
+    /// Name this client as `ru_queue_service`.
+    ///
+    /// Downstream [`crate::context::RequestContext`] attaches the `queue`
+    /// writer pool only when the header equals [`QUEUE_SERVICE_NAME`].
+    pub fn with_caller_service(mut self, name: impl Into<String>) -> Self {
+        self.caller_service = Some(name.into());
+        self
+    }
+
+    /// The queue service's client. Sends [`CALLER_SERVICE_HEADER`].
+    pub fn for_queue_service(config: ServiceClientConfig) -> Self {
+        Self::new(config).with_caller_service(QUEUE_SERVICE_NAME)
     }
 
     fn base_headers(&self) -> Result<header::HeaderMap, ServiceError> {
@@ -137,6 +154,13 @@ impl HttpServiceClient {
             ServiceError::Unexpected(anyhow::anyhow!("invalid service pass header value: {e}"))
         })?;
         map.insert(name, val);
+
+        if let Some(caller) = &self.caller_service {
+            let caller_val = caller.parse::<header::HeaderValue>().map_err(|e| {
+                ServiceError::Unexpected(anyhow::anyhow!("invalid caller service header: {e}"))
+            })?;
+            map.insert(CALLER_SERVICE_HEADER, caller_val);
+        }
 
         Ok(map)
     }
@@ -341,6 +365,20 @@ mod tests {
         let headers = client.base_headers().expect("headers");
         must_eq(headers.get("X-Session-User").expect("user").to_str().expect("str"), "7");
         must_eq(headers.get("X-Service-Key").expect("key").to_str().expect("str"), "secret-pass");
+        assert!(headers.get(CALLER_SERVICE_HEADER).is_none());
+
+        let queue_headers = HttpServiceClient::for_queue_service(ServiceClientConfig {
+            base_url: "http://localhost:8080".to_string(),
+            user_id: 7,
+            micro_service_key: "X-Service-Key".to_string(),
+            micro_service_pass: "secret-pass".to_string()
+        })
+        .base_headers()
+        .expect("queue headers");
+        must_eq(
+            queue_headers.get(CALLER_SERVICE_HEADER).expect("caller").to_str().expect("str"),
+            QUEUE_SERVICE_NAME
+        );
 
         let json_headers = client.json_headers().expect("json headers");
         must_eq(

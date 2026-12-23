@@ -29,6 +29,37 @@ pub const DB_LOGIN_APP: &str = "app";
 /// The only role [`crate::posting::confirm_ctx`] accepts.
 pub const DB_LOGIN_QUEUE: &str = "queue";
 
+/// Header [`crate::service::HttpServiceClient`] sends when the caller names itself.
+pub const CALLER_SERVICE_HEADER: &str = "X-Caller-Service";
+
+/// Value of [`CALLER_SERVICE_HEADER`] for `ru_queue_service`.
+/// The writer pool is attached only for this caller.
+pub const QUEUE_SERVICE_NAME: &str = "ru_queue_service";
+
+/// Second pool, connected as the `queue` login.
+///
+/// Register it as `web::Data<QueueWriterPool>` beside the default `PgPool`.
+/// [`RequestContext`] uses it only when [`CALLER_SERVICE_HEADER`] is
+/// [`QUEUE_SERVICE_NAME`]. Every other caller keeps the `app` pool.
+#[derive(Clone)]
+pub struct QueueWriterPool(pub Arc<PgPool>);
+
+/// Pick the pool and the login recorded on the context.
+///
+/// A missing writer pool stays on `app` even when the caller header matches.
+pub fn pool_for_caller(
+    caller: Option<&str>,
+    app_pool: Arc<PgPool>,
+    writer: Option<Arc<PgPool>>
+) -> (Arc<PgPool>, &'static str) {
+    if caller == Some(QUEUE_SERVICE_NAME)
+        && let Some(writer) = writer
+    {
+        return (writer, DB_LOGIN_QUEUE);
+    }
+    (app_pool, DB_LOGIN_APP)
+}
+
 #[derive(Clone)]
 pub struct RequestContext<T: Clone + GrantConfig> {
     pub pg_context: Arc<PgContext>,
@@ -88,12 +119,15 @@ where
     type Future = Ready<Result<Self, Self::Error>>;
 
     fn from_request(req: &HttpRequest, _payload: &mut Payload) -> Self::Future {
-        let db_pool = match req.app_data::<web::Data<PgPool>>() {
+        let app_pool = match req.app_data::<web::Data<PgPool>>() {
             Some(pool) => pool.clone().into_inner(),
             None => {
                 return ready(Err(ErrorInternalServerError("missing PgPool app data")));
             }
         };
+        let caller = req.headers().get(CALLER_SERVICE_HEADER).and_then(|value| value.to_str().ok());
+        let writer = req.app_data::<web::Data<QueueWriterPool>>().map(|pool| Arc::clone(&pool.0));
+        let (db_pool, db_login) = pool_for_caller(caller, app_pool, writer);
 
         let custom = match req.app_data::<web::Data<T>>() {
             Some(custom) => custom.clone().into_inner(),
@@ -109,10 +143,7 @@ where
             }
         };
 
-        ready(
-            Self::assemble(db_pool, session, custom, DB_LOGIN_APP)
-                .map_err(ErrorInternalServerError)
-        )
+        ready(Self::assemble(db_pool, session, custom, db_login).map_err(ErrorInternalServerError))
     }
 }
 
