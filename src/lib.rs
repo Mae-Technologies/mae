@@ -1,7 +1,8 @@
 //! Opinionated async Rust framework for building Mae-Technologies micro-services.
 //!
 //! Use with [`mae_macros`](https://crates.io/crates/mae_macros) (`#[run_app]`, `#[schema]`,
-//! `#[mae_test]`). API request/response types belong in your service or a models crate.
+//! `#[schema_root]`, `#[trx_schema]`, `#[mae_test]`). API request/response types belong
+//! in your service or a models crate.
 //!
 //! # Public surface (stable for service authors)
 //!
