@@ -2,17 +2,17 @@
 
 Opinionated async Rust framework for building [Mae-Technologies](https://github.com/Mae-Technologies) micro-services.
 
-Pair with [`mae_macros`](https://crates.io/crates/mae_macros) for proc-macro helpers (`#[run_app]`, `#[schema]`, `#[mae_test]`). Request/response DTOs live in your service or in a shared models crate — not in `mae` itself.
+Pair with [`mae_macros`](https://crates.io/crates/mae_macros) for proc-macro helpers (`#[run_app]`, `#[schema]`, `#[schema_root]`, `#[trx_schema]`, `#[mae_test]`). Request/response DTOs live in your service or in a shared models crate — not in `mae` itself.
 
 ## Install
 
 ```toml
 [dependencies]
-mae = "0.5"
-mae_macros = "0.1"
+mae = "0.5.1"
+mae_macros = "0.1.10"
 
 [dev-dependencies]
-mae = { version = "0.5", features = ["test-utils"] }
+mae = { version = "0.5.1", features = ["test-utils"] }
 ```
 
 ## What you get
@@ -23,6 +23,7 @@ mae = { version = "0.5", features = ["test-utils"] }
 | [`context`](src/context.rs) | `RequestContext<YourAppContext>` — pool, session, custom config per request |
 | [`grants`](src/grants.rs) | Row grants in Redis. `GrantWriter` writes. `GrantStore` only reads |
 | [`repo`](src/repo/mod.rs) | Typed Postgres repository layer (`WithExecutor`, filters, `DomainStatus`) |
+| [`posting`](src/posting/mod.rs) | `PostingController` and `confirm_ctx`. A books write runs only on the `queue` login |
 | [`route`](src/route/mod.rs) | `Success` / `ServiceError` / `ServiceResult` HTTP envelope + health routes |
 | [`middleware`](src/middleware/mod.rs) | Session and micro-service auth extractors (wired by `#[run_app]`) |
 | [`session`](src/session.rs) | Session identity (`user_id`, `sys_client_id`) |
@@ -144,6 +145,22 @@ let body: QueueStatus = client.get("/internal/status").await?;
 ```
 
 The hop carries the session user and the service credential. It does not carry company lists or custom views. Downstream services should expose the same `ServiceResult` JSON envelope.
+
+## Posting
+
+A protected write is one attempt. `PostingController::attempt` runs the steps in order. Each step has `execute` and `undo`. When a step fails, the steps that already completed undo in reverse. The controller does not know table names, and it does not call `confirm_ctx`.
+
+`confirm_ctx` allows the write only when this request was recorded with database login `queue` (`DB_LOGIN_QUEUE`). It reads the login stored on the context. It does not query Postgres, and it does not open a transaction. Login `app`, any other name, an empty login, or a context that was never recorded as `queue` returns `ConfirmError` before any SQL.
+
+The `queue` pool is attached only for the queue service.
+
+- Register `web::Data<QueueWriterPool>` beside the application `PgPool`. That pool connects as the `queue` login.
+- Middleware uses it only when the header `X-Caller-Service` is `ru_queue_service` and the writer pool is registered.
+- Every other caller stays on the `app` pool. A missing writer pool stays on `app` even when the header matches. `confirm_ctx` then refuses the write.
+
+`#[trx_schema]` in `mae_macros` is the books row. `try_create` and `try_edit` call `confirm_ctx` and then one attempt. `select` works for `app` and for `queue`. That macro does not emit `insert`, `update`, or `delete`.
+
+A person posts and edits through the queue service. The books service writes its own rows on the `queue` pool inside that same attempt. A failed step undoes the rows that attempt already wrote.
 
 ## Row grants
 

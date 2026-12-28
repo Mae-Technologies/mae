@@ -120,11 +120,14 @@ async fn undo_completed<T>(
 mod tests {
     use super::*;
     use crate::posting::step::{BoxFuture, PostingError, PostingStep, StepOutcome};
+    use crate::testing::must::{must_be_true, must_eq};
     use std::sync::{Arc, Mutex};
 
     #[derive(Debug, Default)]
     struct Details {
-        log: Vec<String>
+        log: Vec<String>,
+        row_active: bool,
+        row_trace: Vec<bool>
     }
 
     struct MockStep {
@@ -151,6 +154,8 @@ mod tests {
                 if self.fail_execute {
                     return Err(PostingError::new(format!("{} boom", self.name)));
                 }
+                ctx.write_details.row_active = true;
+                ctx.write_details.row_trace.push(true);
                 Ok(StepOutcome::Completed)
             })
         }
@@ -167,6 +172,8 @@ mod tests {
                 if self.fail_undo {
                     return Err(PostingError::new(format!("{} undo boom", self.name)));
                 }
+                ctx.write_details.row_active = false;
+                ctx.write_details.row_trace.push(false);
                 Ok(())
             })
         }
@@ -210,6 +217,8 @@ mod tests {
         assert_eq!(report.completed_steps, vec!["ops"]);
         let log = shared.lock().map(|g| g.clone()).unwrap_or_default();
         assert_eq!(log, vec!["exec:ops", "exec:accounting", "undo:ops"]);
+        must_eq(ctx.write_details.row_trace.clone(), vec![true, false]);
+        must_be_true(!ctx.write_details.row_active);
     }
 
     #[tokio::test]

@@ -21,6 +21,45 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::{Mutex, MutexGuard};
 
+/// Database LOGIN recorded by [`PgContext::new`]. Today's services use this role.
+/// [`crate::posting::confirm_ctx`] refuses it.
+pub const DB_LOGIN_APP: &str = "app";
+
+/// Database LOGIN that will be a member of NOLOGIN `queue_user`.
+/// The only role [`crate::posting::confirm_ctx`] accepts.
+pub const DB_LOGIN_QUEUE: &str = "queue";
+
+/// Header [`crate::service::HttpServiceClient`] sends when the caller names itself.
+pub const CALLER_SERVICE_HEADER: &str = "X-Caller-Service";
+
+/// Value of [`CALLER_SERVICE_HEADER`] for `ru_queue_service`.
+/// The writer pool is attached only for this caller.
+pub const QUEUE_SERVICE_NAME: &str = "ru_queue_service";
+
+/// Second pool, connected as the `queue` login.
+///
+/// Register it as `web::Data<QueueWriterPool>` beside the default `PgPool`.
+/// [`RequestContext`] uses it only when [`CALLER_SERVICE_HEADER`] is
+/// [`QUEUE_SERVICE_NAME`]. Every other caller keeps the `app` pool.
+#[derive(Clone)]
+pub struct QueueWriterPool(pub Arc<PgPool>);
+
+/// Pick the pool and the login recorded on the context.
+///
+/// A missing writer pool stays on `app` even when the caller header matches.
+pub fn pool_for_caller(
+    caller: Option<&str>,
+    app_pool: Arc<PgPool>,
+    writer: Option<Arc<PgPool>>
+) -> (Arc<PgPool>, &'static str) {
+    if caller == Some(QUEUE_SERVICE_NAME)
+        && let Some(writer) = writer
+    {
+        return (writer, DB_LOGIN_QUEUE);
+    }
+    (app_pool, DB_LOGIN_APP)
+}
+
 #[derive(Clone)]
 pub struct RequestContext<T: Clone + GrantConfig> {
     pub pg_context: Arc<PgContext>,
@@ -34,22 +73,41 @@ impl<T: Clone + GrantConfig> RequestContext<T> {
         session: ReqData<Session<T::Snapshot>>,
         custom: Data<T>
     ) -> Result<Self> {
-        Self::assemble(db_pool.into_inner(), Arc::new(session.into_inner()), custom.into_inner())
+        Self::assemble(
+            db_pool.into_inner(),
+            Arc::new(session.into_inner()),
+            custom.into_inner(),
+            DB_LOGIN_APP
+        )
     }
     pub async fn new(
         db_pool: Arc<PgPool>,
         session: Arc<Session<T::Snapshot>>,
         custom: Arc<T>
     ) -> Result<Self> {
-        Self::assemble(db_pool, session, custom)
+        Self::assemble(db_pool, session, custom, DB_LOGIN_APP)
+    }
+
+    /// Same as [`new`](Self::new), but records `db_login` on the [`PgContext`].
+    ///
+    /// Middleware that holds the `queue` pool passes [`DB_LOGIN_QUEUE`].
+    /// The string is the caller's role name. It is not read from the pool.
+    pub async fn for_login(
+        db_pool: Arc<PgPool>,
+        session: Arc<Session<T::Snapshot>>,
+        custom: Arc<T>,
+        db_login: &str
+    ) -> Result<Self> {
+        Self::assemble(db_pool, session, custom, db_login)
     }
 
     fn assemble(
         db_pool: Arc<PgPool>,
         session: Arc<Session<T::Snapshot>>,
-        custom: Arc<T>
+        custom: Arc<T>,
+        db_login: &str
     ) -> Result<Self> {
-        let pg_context = Arc::new(PgContext::new(db_pool)?);
+        let pg_context = Arc::new(PgContext::for_login(db_pool, db_login)?);
         Ok(RequestContext { pg_context, session, custom })
     }
 }
@@ -61,12 +119,15 @@ where
     type Future = Ready<Result<Self, Self::Error>>;
 
     fn from_request(req: &HttpRequest, _payload: &mut Payload) -> Self::Future {
-        let db_pool = match req.app_data::<web::Data<PgPool>>() {
+        let app_pool = match req.app_data::<web::Data<PgPool>>() {
             Some(pool) => pool.clone().into_inner(),
             None => {
                 return ready(Err(ErrorInternalServerError("missing PgPool app data")));
             }
         };
+        let caller = req.headers().get(CALLER_SERVICE_HEADER).and_then(|value| value.to_str().ok());
+        let writer = req.app_data::<web::Data<QueueWriterPool>>().map(|pool| Arc::clone(&pool.0));
+        let (db_pool, db_login) = pool_for_caller(caller, app_pool, writer);
 
         let custom = match req.app_data::<web::Data<T>>() {
             Some(custom) => custom.clone().into_inner(),
@@ -82,23 +143,41 @@ where
             }
         };
 
-        ready(Self::assemble(db_pool, session, custom).map_err(ErrorInternalServerError))
+        ready(Self::assemble(db_pool, session, custom, db_login).map_err(ErrorInternalServerError))
     }
 }
 
 /// Pool and transaction for one request.
 /// Company grants live on [`Session`](crate::session::Session), not here.
 /// The snapshot type is [`GrantConfig::Snapshot`](crate::grants::GrantConfig::Snapshot).
+///
+/// `db_login` is the database LOGIN the caller recorded at construction.
+/// [`crate::posting::confirm_ctx`] reads that label. It does not query
+/// `current_user` and it does not call the pool.
 #[derive(Clone)]
 pub struct PgContext {
     pub tx: Arc<Mutex<Option<PgTransaction<'static>>>>,
-    pub db_pool: Arc<PgPool>
+    pub db_pool: Arc<PgPool>,
+    db_login: String
 }
 
 impl PgContext {
+    /// Record [`DB_LOGIN_APP`]. Existing callers keep this constructor.
     pub fn new(db_pool: Arc<PgPool>) -> Result<Self> {
+        Self::for_login(db_pool, DB_LOGIN_APP)
+    }
+
+    /// Record `db_login` as supplied by the caller.
+    ///
+    /// An empty string is stored and later refused. This does not connect.
+    pub fn for_login(db_pool: Arc<PgPool>, db_login: &str) -> Result<Self> {
         let tx = Arc::new(Mutex::new(None));
-        Ok(PgContext { tx, db_pool })
+        Ok(PgContext { tx, db_pool, db_login: db_login.to_owned() })
+    }
+
+    /// Login recorded by [`new`](Self::new) or [`for_login`](Self::for_login).
+    pub fn db_login(&self) -> &str {
+        &self.db_login
     }
 
     pub async fn with_tx<R, F>(&self, f: F) -> Result<R>

@@ -15,4 +15,10 @@ exceptions = [
   # (3) Rationale: Scoped exception avoids blanket CC0-1.0 in deny.toml (would permit any future CC0 crate).
   #     Alternatives rejected: replace config (large refactor); fork tiny-keccak (ongoing maintenance).
   { crate = "tiny-keccak", allow = ["CC0-1.0"] },
+  # zstd-sys v2.2 (BSD-3-Clause AND BSD-2-Clause)
+  # (1) Risk: BSD-2-Clause is permissive. No copyleft. Attribution stays in the crate notices.
+  # (2) Source: actix-http → zstd → zstd-safe → zstd-sys, pulled in to clear the zstd advisories.
+  # (3) Rationale: The patched zstd-sys adds BSD-2-Clause beside BSD-3-Clause, which is already allowed.
+  #     A workspace-wide BSD-2-Clause allow would accept any future crate. This exception is that one crate.
+  { crate = "zstd-sys", allow = ["BSD-2-Clause"] },
 ]
